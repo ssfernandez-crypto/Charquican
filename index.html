@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Charquicán">
+<meta name="theme-color" content="#7d2e00">
+<title>Charquicán</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#fdf6ee;color:#2c1810;min-height:100vh;-webkit-font-smoothing:antialiased}
+.app{max-width:660px;margin:0 auto;padding:0 14px 50px}
+
+/* HEADER */
+.hdr{display:flex;align-items:center;justify-content:space-between;padding:22px 0 16px;border-bottom:1px solid #e8d5be}
+.hdr-center{text-align:center;flex:1}
+.hdr h1{font-size:1.45rem;color:#7d2e00;font-weight:800}
+.hdr p{color:#b07040;font-size:.75rem;margin-top:2px;font-style:italic}
+.dl-btn{background:#7d2e00;color:#fff;border:none;border-radius:10px;padding:9px 13px;font-size:.78rem;font-weight:700;cursor:pointer;white-space:nowrap;line-height:1.3;text-align:center}
+.dl-btn:active{background:#5a1e00}
+
+/* TABS */
+.tabs{display:flex;border-bottom:2px solid #e8d5be}
+.tab{flex:1;padding:14px 8px;text-align:center;cursor:pointer;font-size:.92rem;font-weight:600;color:#b07040;border-bottom:3px solid transparent;margin-bottom:-2px;transition:color .2s,border-color .2s;user-select:none}
+.tab.on{color:#7d2e00;border-bottom-color:#c0392b}
+
+/* PANELS */
+.panel{display:none;padding:18px 0}
+.panel.on{display:block}
+
+/* PROGRESS */
+.prog-wrap{margin-bottom:20px}
+.prog-lbl{display:flex;justify-content:space-between;font-size:.78rem;color:#b07040;margin-bottom:6px}
+.prog-track{height:7px;background:#ead9c5;border-radius:4px;overflow:hidden}
+.prog-fill{height:100%;background:linear-gradient(to right,#e67e22,#c0392b);border-radius:4px;transition:width .4s}
+
+/* INGREDIENT GROUP */
+.grp{margin-bottom:20px}
+.grp-hdr{font-size:.7rem;text-transform:uppercase;letter-spacing:1.5px;color:#9b5c2a;font-weight:700;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between}
+
+/* ITEM ROW */
+.irow{display:flex;align-items:center;gap:10px;padding:13px 14px;background:#fff;border-radius:11px;margin-bottom:6px;border:1.5px solid #ead9c5;transition:background .2s,border-color .2s;min-height:50px}
+.irow.done{background:#faf3eb;border-color:#e8d0b0}
+
+/* CHECKBOX */
+.chk{width:26px;height:26px;border-radius:50%;border:2px solid #d4a878;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;transition:all .2s;background:#fff;min-width:26px}
+.chk.on{background:#c0392b;border-color:#c0392b}
+.chk.on::after{content:'✓';color:#fff;font-size:13px;font-weight:900}
+
+.itxt{flex:1;font-size:.92rem;line-height:1.4}
+.itxt.done{text-decoration:line-through;color:#c0a080}
+.iinput{flex:1;font-size:.92rem;border:none;outline:none;background:#fef6ec;padding:4px 8px;border-radius:5px;border-bottom:2px solid #e67e22;font-family:inherit;min-width:0}
+
+/* ICON BUTTONS */
+.ibtn{min-width:36px;min-height:36px;border-radius:8px;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0;background:transparent;color:#c0a080;transition:background .15s}
+.ibtn:active{background:#f5e8d8}
+.ibtn.del:active{background:#fde8e8}
+.ibtn.sav:active{background:#e8f5e8}
+
+/* ADD BUTTON */
+.add-btn{width:100%;padding:12px;border:1.5px dashed #d4a878;border-radius:11px;background:transparent;cursor:pointer;color:#b07040;font-size:.85rem;transition:all .2s;margin-top:4px;font-family:inherit}
+.add-btn:active{background:#fef3e6;border-color:#c0392b;color:#c0392b}
+
+/* STEP ROW */
+.srow{display:flex;gap:13px;padding:15px;background:#fff;border-radius:13px;margin-bottom:10px;border:1.5px solid #ead9c5;transition:background .2s,border-color .2s}
+.srow.done{background:#faf3eb;border-color:#e8d0b0}
+.snum{width:32px;height:32px;border-radius:50%;background:#c0392b;color:#fff;display:flex;align-items:center;justify-content:center;font-size:.82rem;font-weight:800;flex-shrink:0;margin-top:1px;cursor:pointer;transition:background .2s;user-select:none;min-width:32px}
+.srow.done .snum{background:#bbb}
+.sbody{flex:1;min-width:0}
+.stitle{font-weight:700;font-size:.93rem;color:#7d2e00;margin-bottom:3px}
+.sdesc{font-size:.86rem;color:#5a3a20;line-height:1.55}
+.srow.done .stitle,.srow.done .sdesc{color:#b09070}
+.sacts{display:flex;flex-direction:column;gap:2px;flex-shrink:0}
+.sinput-t{width:100%;font-size:.93rem;font-weight:700;color:#7d2e00;border:none;outline:none;background:#fef6ec;padding:4px 8px;border-radius:5px;border-bottom:2px solid #e67e22;margin-bottom:6px;font-family:inherit}
+.sinput-d{width:100%;font-size:.86rem;color:#5a3a20;border:none;outline:none;background:#fef6ec;padding:4px 8px;border-radius:5px;border-bottom:2px solid #e67e22;resize:vertical;min-height:60px;line-height:1.55;font-family:inherit}
+
+/* INSTALL BANNER */
+.banner{background:#7d2e00;color:#fff;border-radius:12px;padding:13px 16px;margin-bottom:18px;font-size:.82rem;line-height:1.6}
+.banner strong{font-size:.87rem;display:block;margin-bottom:4px}
+.banner-close{float:right;background:transparent;border:none;color:#fff;font-size:1.1rem;cursor:pointer;margin-left:8px;margin-top:-2px;opacity:.8}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<div class="app">
+  <div class="hdr">
+    <div style="width:80px"></div>
+    <div class="hdr-center">
+      <h1>🫕 Charquicán</h1>
+      <p>Receta personal · editable</p>
+    </div>
+    <button class="dl-btn" onclick="descargar()">⬇ Descargar<br>HTML</button>
+  </div>
+
+  <div id="banner" class="banner" style="margin-top:14px">
+    <button class="banner-close" onclick="document.getElementById('banner').remove()">✕</button>
+    <strong>📲 Instalar en iPhone</strong>
+    Descarga el archivo → ábrelo en Safari → toca <em>Compartir</em> → <em>Agregar a pantalla de inicio</em>
+    <br><strong style="margin-top:6px;display:block">📲 Instalar en Android</strong>
+    Descarga el archivo → ábrelo en Chrome → menú ⋮ → <em>Agregar a pantalla de inicio</em>
+  </div>
+
+  <div class="tabs">
+    <div class="tab on" id="tab-i" onclick="sw('i')">🧅 Ingredientes</div>
+    <div class="tab" id="tab-s" onclick="sw('s')">🍳 Preparación</div>
+  </div>
+
+  <div class="panel on" id="panel-i">
+    <div class="prog-wrap">
+      <div class="prog-lbl"><span>Ingredientes reunidos</span><span id="ic">0 / 19</span></div>
+      <div class="prog-track"><div class="prog-fill" id="ib" style="width:0%"></div></div>
+    </div>
+    <div id="ilist"><div class="grp"><div class="grp-hdr"><span>Sofrito</span><button class="ibtn" onclick="addIng(0)">＋</button></div><div class="irow" id="ir-78nu0m9li"><div class="chk"></div><span class="itxt">2 cucharadas de aceite</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-qbv3i7ex8"><div class="chk"></div><span class="itxt">1 taza de cebolla picada</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-jbj9sv5cs"><div class="chk"></div><span class="itxt">1 taza de pimentón picado</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-uxmifgwe7"><div class="chk"></div><span class="itxt">3 a 4 dientes de ajo picados</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="grp"><div class="grp-hdr"><span>Carne y aliños</span><button class="ibtn" onclick="addIng(1)">＋</button></div><div class="irow" id="ir-xcy7cyplo"><div class="chk"></div><span class="itxt">500 g de carne picada</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-05tw5udwl"><div class="chk"></div><span class="itxt">1 cucharadita de ají de color (o paprika)</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-lauqy2jrf"><div class="chk"></div><span class="itxt">1 cucharadita de comino</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-gcosm8hg1"><div class="chk"></div><span class="itxt">Sal a gusto</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="grp"><div class="grp-hdr"><span>Verduras base</span><button class="ibtn" onclick="addIng(2)">＋</button></div><div class="irow" id="ir-vfdzsf5oa"><div class="chk"></div><span class="itxt">Papas</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-3hp1p0ydj"><div class="chk"></div><span class="itxt">Zapallo (camote o zapallo de guarda)</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-9hw2kqkef"><div class="chk"></div><span class="itxt">Camote (opcional)</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="grp"><div class="grp-hdr"><span>Hierbas aromáticas</span><button class="ibtn" onclick="addIng(3)">＋</button></div><div class="irow" id="ir-udp4py7mg"><div class="chk"></div><span class="itxt">1 ramito de apio y perejil</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-prk0mxz9a"><div class="chk"></div><span class="itxt">Orégano a gusto</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-s23xprb8l"><div class="chk"></div><span class="itxt">1 o 2 hojas de laurel</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="grp"><div class="grp-hdr"><span>Verduras complementarias</span><button class="ibtn" onclick="addIng(4)">＋</button></div><div class="irow" id="ir-3xsaj2c97"><div class="chk"></div><span class="itxt">Porotos verdes</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-4xyq8zyf5"><div class="chk"></div><span class="itxt">Zapallo italiano</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-ehdkbmwlz"><div class="chk"></div><span class="itxt">Arvejas</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-tzz95c6hi"><div class="chk"></div><span class="itxt">Choclo desgranado</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div><div class="irow" id="ir-der054awf"><div class="chk"></div><span class="itxt">Hojas de espinaca o acelga</span><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div></div>
+  </div>
+
+  <div class="panel" id="panel-s">
+    <div class="prog-wrap">
+      <div class="prog-lbl"><span>Pasos completados</span><span id="sc">0 / 10</span></div>
+      <div class="prog-track"><div class="prog-fill" id="sb" style="width:0%"></div></div>
+    </div>
+    <div id="slist"><div class="srow" id="sr-z4qysnhc5"><div class="snum">1</div><div class="sbody"><div class="stitle">Preparar el sofrito</div><div class="sdesc">Calentar el aceite en una olla grande. Agregar la cebolla, el pimentón y el ajo, y cocinar durante 5 a 8 minutos.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-2gqzi1kmp"><div class="snum">2</div><div class="sbody"><div class="stitle">Agregar la carne</div><div class="sdesc">Incorporar la carne picada y cocinar hasta que se dore ligeramente.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-hjyf60a6u"><div class="snum">3</div><div class="sbody"><div class="stitle">Condimentar</div><div class="sdesc">Añadir el ají de color, el comino y la sal.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-jaqvtwdf2"><div class="snum">4</div><div class="sbody"><div class="stitle">Agregar las verduras duras</div><div class="sdesc">Incorporar las papas, el zapallo y el camote cortados en cubos.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-w2ije40y7"><div class="snum">5</div><div class="sbody"><div class="stitle">Añadir hierbas aromáticas</div><div class="sdesc">Agregar el ramito de apio y perejil, el orégano y las hojas de laurel.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-v5nfsjqok"><div class="snum">6</div><div class="sbody"><div class="stitle">Cocción inicial</div><div class="sdesc">Verter un poco de agua hirviendo, tapar y cocinar entre 15 y 25 minutos, hasta que las verduras estén blandas.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-xq01alyw2"><div class="snum">7</div><div class="sbody"><div class="stitle">Agregar las verduras restantes</div><div class="sdesc">Incorporar los porotos verdes, el zapallo italiano, las arvejas, el choclo y la espinaca o acelga.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-zizzphjbr"><div class="snum">8</div><div class="sbody"><div class="stitle">Cocción final</div><div class="sdesc">Cocinar hasta que todas las verduras estén tiernas.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-br5zubuw6"><div class="snum">9</div><div class="sbody"><div class="stitle">Moler y mezclar</div><div class="sdesc">Retirar el ramito de hierbas y las hojas de laurel. Aplastar parte de las papas y del zapallo con una cuchara de palo o un pisa papas, mezclando hasta obtener la textura característica del charquicán: ni sopa ni puré, sino esa gloriosa zona intermedia donde Chile encontró la felicidad.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div><div class="srow" id="sr-27pvnmse8"><div class="snum">10</div><div class="sbody"><div class="stitle">Servir</div><div class="sdesc">Servir bien caliente. Idealmente acompañado con un huevo frito encima, porque si vamos a hacer las cosas, hagámoslas bien.</div></div><div class="sacts"><button class="ibtn">✏️</button><button class="ibtn del">🗑</button></div></div></div>
+    <button class="add-btn" onclick="addStep()">＋ Agregar paso</button>
+  </div>
+</div>
+
+<script>
+let uid=()=>Math.random().toString(36).substr(2,9);
+
+let groups=[
+  {name:"Sofrito",items:[
+    {id:uid(),t:"2 cucharadas de aceite",c:false},
+    {id:uid(),t:"1 taza de cebolla picada",c:false},
+    {id:uid(),t:"1 taza de pimentón picado",c:false},
+    {id:uid(),t:"3 a 4 dientes de ajo picados",c:false},
+  ]},
+  {name:"Carne y aliños",items:[
+    {id:uid(),t:"500 g de carne picada",c:false},
+    {id:uid(),t:"1 cucharadita de ají de color (o paprika)",c:false},
+    {id:uid(),t:"1 cucharadita de comino",c:false},
+    {id:uid(),t:"Sal a gusto",c:false},
+  ]},
+  {name:"Verduras base",items:[
+    {id:uid(),t:"Papas",c:false},
+    {id:uid(),t:"Zapallo (camote o zapallo de guarda)",c:false},
+    {id:uid(),t:"Camote (opcional)",c:false},
+  ]},
+  {name:"Hierbas aromáticas",items:[
+    {id:uid(),t:"1 ramito de apio y perejil",c:false},
+    {id:uid(),t:"Orégano a gusto",c:false},
+    {id:uid(),t:"1 o 2 hojas de laurel",c:false},
+  ]},
+  {name:"Verduras complementarias",items:[
+    {id:uid(),t:"Porotos verdes",c:false},
+    {id:uid(),t:"Zapallo italiano",c:false},
+    {id:uid(),t:"Arvejas",c:false},
+    {id:uid(),t:"Choclo desgranado",c:false},
+    {id:uid(),t:"Hojas de espinaca o acelga",c:false},
+  ]},
+];
+
+let steps=[
+  {id:uid(),ti:"Preparar el sofrito",de:"Calentar el aceite en una olla grande. Agregar la cebolla, el pimentón y el ajo, y cocinar durante 5 a 8 minutos.",c:false},
+  {id:uid(),ti:"Agregar la carne",de:"Incorporar la carne picada y cocinar hasta que se dore ligeramente.",c:false},
+  {id:uid(),ti:"Condimentar",de:"Añadir el ají de color, el comino y la sal.",c:false},
+  {id:uid(),ti:"Agregar las verduras duras",de:"Incorporar las papas, el zapallo y el camote cortados en cubos.",c:false},
+  {id:uid(),ti:"Añadir hierbas aromáticas",de:"Agregar el ramito de apio y perejil, el orégano y las hojas de laurel.",c:false},
+  {id:uid(),ti:"Cocción inicial",de:"Verter un poco de agua hirviendo, tapar y cocinar entre 15 y 25 minutos, hasta que las verduras estén blandas.",c:false},
+  {id:uid(),ti:"Agregar las verduras restantes",de:"Incorporar los porotos verdes, el zapallo italiano, las arvejas, el choclo y la espinaca o acelga.",c:false},
+  {id:uid(),ti:"Cocción final",de:"Cocinar hasta que todas las verduras estén tiernas.",c:false},
+  {id:uid(),ti:"Moler y mezclar",de:"Retirar el ramito de hierbas y las hojas de laurel. Aplastar parte de las papas y del zapallo con una cuchara de palo o un pisa papas, mezclando hasta obtener la textura característica del charquicán: ni sopa ni puré, sino esa gloriosa zona intermedia donde Chile encontró la felicidad.",c:false},
+  {id:uid(),ti:"Servir",de:"Servir bien caliente. Idealmente acompañado con un huevo frito encima, porque si vamos a hacer las cosas, hagámoslas bien.",c:false},
+];
+
+let pendingEditI=null, pendingEditS=null;
+
+function sw(tab){
+  ['i','s'].forEach(k=>{
+    document.getElementById('tab-'+k).classList.toggle('on',k===tab);
+    document.getElementById('panel-'+k).classList.toggle('on',k===tab);
+  });
+}
+
+/* ── INGREDIENTES ── */
+function renderI(){
+  const el=document.getElementById('ilist');
+  el.innerHTML='';
+  let tot=0,chk=0;
+  groups.forEach((g,gi)=>{
+    tot+=g.items.length;
+    chk+=g.items.filter(i=>i.c).length;
+    const grpDiv=document.createElement('div');
+    grpDiv.className='grp';
+    const hdr=document.createElement('div');
+    hdr.className='grp-hdr';
+    hdr.innerHTML=`<span>${g.name}</span><button class="ibtn" onclick="addIng(${gi})">＋</button>`;
+    grpDiv.appendChild(hdr);
+    g.items.forEach((item,ii)=>grpDiv.appendChild(mkIrow(item,gi,ii)));
+    el.appendChild(grpDiv);
+  });
+  const pct=tot?Math.round(chk/tot*100):0;
+  document.getElementById('ic').textContent=`${chk} / ${tot}`;
+  document.getElementById('ib').style.width=pct+'%';
+  if(pendingEditI){
+    const {id,gi,ii}=pendingEditI; pendingEditI=null;
+    const row=document.getElementById('ir-'+id);
+    if(row) startEditI(id,gi,ii,row);
+  }
+}
+
+function mkIrow(item,gi,ii){
+  const row=document.createElement('div');
+  row.className='irow'+(item.c?' done':'');
+  row.id='ir-'+item.id;
+  const cb=document.createElement('div');
+  cb.className='chk'+(item.c?' on':'');
+  cb.onclick=()=>{groups[gi].items[ii].c=!groups[gi].items[ii].c;renderI()};
+  row.appendChild(cb);
+  const txt=document.createElement('span');
+  txt.className='itxt'+(item.c?' done':'');
+  txt.textContent=item.t;
+  row.appendChild(txt);
+  const eb=document.createElement('button');
+  eb.className='ibtn';eb.textContent='✏️';
+  eb.onclick=()=>startEditI(item.id,gi,ii,row);
+  row.appendChild(eb);
+  const db=document.createElement('button');
+  db.className='ibtn del';db.textContent='🗑';
+  db.onclick=()=>{groups[gi].items.splice(ii,1);renderI()};
+  row.appendChild(db);
+  return row;
+}
+
+function startEditI(id,gi,ii,row){
+  const txt=row.querySelector('.itxt,.iinput');
+  const eb=row.querySelector('.ibtn:not(.del)');
+  const inp=document.createElement('input');
+  inp.className='iinput';inp.value=groups[gi].items[ii].t;
+  row.replaceChild(inp,txt);
+  const sb=document.createElement('button');
+  sb.className='ibtn sav';sb.textContent='💾';
+  sb.onclick=()=>{const v=inp.value.trim();if(v)groups[gi].items[ii].t=v;renderI()};
+  row.replaceChild(sb,eb);
+  inp.focus();inp.select();
+  inp.onkeydown=e=>{if(e.key==='Enter')sb.click();if(e.key==='Escape')renderI()};
+}
+
+function addIng(gi){
+  const nid=uid();
+  groups[gi].items.push({id:nid,t:'Nuevo ingrediente',c:false});
+  pendingEditI={id:nid,gi,ii:groups[gi].items.length-1};
+  renderI();
+}
+
+/* ── PREPARACIÓN ── */
+function renderS(){
+  const el=document.getElementById('slist');
+  el.innerHTML='';
+  const tot=steps.length,chk=steps.filter(s=>s.c).length;
+  document.getElementById('sc').textContent=`${chk} / ${tot}`;
+  document.getElementById('sb').style.width=(tot?Math.round(chk/tot*100):0)+'%';
+  steps.forEach((s,si)=>el.appendChild(mkSrow(s,si)));
+  if(pendingEditS!==null){
+    const si=pendingEditS;pendingEditS=null;
+    const row=document.getElementById('sr-'+steps[si].id);
+    if(row)startEditS(si,row);
+  }
+}
+
+function mkSrow(step,si){
+  const row=document.createElement('div');
+  row.className='srow'+(step.c?' done':'');
+  row.id='sr-'+step.id;
+  const num=document.createElement('div');
+  num.className='snum';num.textContent=step.c?'✓':(si+1);
+  num.onclick=()=>{steps[si].c=!steps[si].c;renderS()};
+  row.appendChild(num);
+  const body=document.createElement('div');
+  body.className='sbody';
+  const ti=document.createElement('div');ti.className='stitle';ti.textContent=step.ti;
+  const de=document.createElement('div');de.className='sdesc';de.textContent=step.de;
+  body.appendChild(ti);body.appendChild(de);
+  row.appendChild(body);
+  const acts=document.createElement('div');
+  acts.className='sacts';
+  const eb=document.createElement('button');
+  eb.className='ibtn';eb.textContent='✏️';
+  eb.onclick=()=>startEditS(si,row);
+  acts.appendChild(eb);
+  const db=document.createElement('button');
+  db.className='ibtn del';db.textContent='🗑';
+  db.onclick=()=>{steps.splice(si,1);renderS()};
+  acts.appendChild(db);
+  row.appendChild(acts);
+  return row;
+}
+
+function startEditS(si,row){
+  const body=row.querySelector('.sbody');
+  const acts=row.querySelector('.sacts');
+  const eb=acts.querySelector('.ibtn:not(.del)');
+  body.innerHTML='';
+  const ti=document.createElement('input');ti.className='sinput-t';ti.value=steps[si].ti;
+  const de=document.createElement('textarea');de.className='sinput-d';de.value=steps[si].de;
+  body.appendChild(ti);body.appendChild(de);
+  const sb=document.createElement('button');
+  sb.className='ibtn sav';sb.textContent='💾';
+  sb.onclick=()=>{
+    const tv=ti.value.trim(),dv=de.value.trim();
+    if(tv)steps[si].ti=tv;if(dv)steps[si].de=dv;renderS();
+  };
+  acts.replaceChild(sb,eb);
+  ti.focus();ti.select();
+  ti.onkeydown=e=>{if(e.key==='Escape')renderS()};
+}
+
+function addStep(){
+  steps.push({id:uid(),ti:'Nuevo paso',de:'Descripción del paso...',c:false});
+  pendingEditS=steps.length-1;
+  renderS();
+  setTimeout(()=>document.getElementById('slist').lastElementChild?.scrollIntoView({behavior:'smooth'}),50);
+}
+
+/* ── DESCARGA ── */
+function descargar(){
+  const html='<!DOCTYPE html>\n'+document.documentElement.outerHTML;
+  const blob=new Blob([html],{type:'text/html;charset=utf-8'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='charquican.html';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+renderI();renderS();
+</script>
+
+
+</body></html>
